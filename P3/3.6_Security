@@ -1,0 +1,59 @@
+# 3.6 Security
+
+## Protected API call and trust boundaries
+
+The example below traces a morning reviewer acknowledging a report for an assigned team. The local environment uses Nginx and Keycloak, on AWS, the equivalent components are the Application Load Balancer (ALB) and Amazon Cognito.
+
+```mermaid
+sequenceDiagram
+    actor R as Morning reviewer
+    participant I as OIDC issuer (Keycloak / Cognito)
+    participant G as HTTPS endpoint (Nginx / ALB)
+    participant A as API (permission enforcement)
+    participant D as PostgreSQL / RDS
+    R->>I: HTTPS sign-in (authorization code + PKCE)
+    I-->>R: Authorization code via redirect
+    R->>I: HTTPS code exchange with PKCE verifier
+    I-->>R: Access token and ID token
+    Note over R,G: TLS boundary - local CA / public trusted CA
+    R->>G: HTTPS PUT acknowledgement + bearer access token
+    Note over G,A: Private application network boundary
+    G->>A: Forward request (HTTP 8080)
+    A->>I: Retrieve trusted JWKS over HTTPS (cached)
+    A->>A: Verify access token
+    alt Valid token and authorised role and team
+        A->>D: Check report and commit acknowledgement and audit
+        D-->>A: Commit confirmed
+        A-->>G: 201 Created or 200 OK
+    else Missing or invalid token, or insufficient permission
+        A->>D: Record denied attempt
+        A-->>G: 401 or 403
+    end
+    G-->>R: HTTPS response
+```
+
+TLS terminates at the proxy or load balancer. The API is reachable only through the private application network and enforces permissions itself. The diagram assumes the report exists for the authorised request, otherwise the API returns `404 Not Found`.
+
+## Server identity (TLS)
+
+The local HTTPS endpoint is `https://api.nightshift.test:443`, resolving to the loopback address. A dedicated local certificate authority (CA) signs the Nginx server certificate. The client explicitly trusts the local CA certificate and verifies:
+
+- The certificate chain and signatures lead to the trusted CA.
+- The current time falls within the certificates' validity periods.
+- The requested hostname, `api.nightshift.test`, matches the server certificate's Subject Alternative Name (SAN).
+
+An untrusted, expired or hostname-mismatched certificate causes the client to reject the connection before sending the HTTP request or token. The local identity endpoint, `https://auth.nightshift.test`, uses its own matching certificate. The CA private key and server private keys remain outside Git. On AWS, ACM provides the certificate for the ALB's public DNS hostname.
+
+## User identity and access control
+
+Users sign in through OpenID Connect using the Authorization Code flow with PKCE (S256). Keycloak locally and Cognito on AWS authenticate the user and issue tokens. The client sends the OAuth 2.0 access token in the `Authorization: Bearer <token>` header, the ID token is not accepted as an API credential.
+
+Before accessing the requested resource, the API:
+
+1. Verifies the JWT signature using the configured issuer's public signing keys (JWKS), and checks the expected issuer, expiry, intended client, access-token type and required API scopes. Keycloak is configured with the API audience, Cognito checks `token_use=access`, `client_id` and the API audience when resource binding is configured.
+2. Identifies the user by the verified issuer and subject (`iss`, `sub`), and checks their assigned role and team membership against server-side authorisation data.
+3. Enforces the permissions from Section 2: only a reviewer assigned to the requested team can acknowledge its published report.
+
+A missing or invalid token returns `401 Unauthorized`, a valid identity without the required permission receives `403 Forbidden`. Successful acknowledgements and their audit records are committed together, denied API attempts are also recorded. TLS handshake failures occur before the API receives a request and are handled separately in connection diagnostics. No credentials, tokens or raw readings are included in audit events.
+
+References: [Keycloak OpenID Connect](https://www.keycloak.org/securing-apps/oidc-layers), [Amazon Cognito JWT verification](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-tokens-verifying-a-jwt.html).

@@ -1,0 +1,85 @@
+# 3.4 Execution lifecycle
+
+## Worker lifecycle
+
+The worker is a long-running, stateless container. It starts by loading its configuration and connecting to the queue and PostgreSQL. It receives a batch reference, claims a processing lease, retrieves the original input, validates the batch and applies the specified rule version.
+
+```mermaid
+flowchart TD
+    S[Start worker container] --> C[Connect to queue and database]
+    C --> Q[Poll queue for task]
+    Q --> L[Claim attempt and read batch]
+    L --> V[Validate and classify]
+    V --> D[Commit report or rejection and audit event]
+    D --> A[Acknowledge queue message]
+    A --> Q
+    L -.->|Worker stops| F[Lease and message visibility expire]
+    V -.->|Worker stops| F
+    D -.->|Stops before acknowledgement| F
+    F --> R[Replacement worker]
+    R --> Q
+```
+
+A worker finishes a batch only after its terminal outcome is committed. It then removes the queue message and polls for another task. On graceful shutdown, it stops receiving new tasks and attempts to finish its current task before exiting.
+
+If a worker stops unexpectedly, the queue can redeliver the message and a replacement worker checks the stored batch status and lease. It resumes processing from the original input if the lease has expired, or acknowledges the message without republishing if the result already exists. The unique report key prevents duplicate reports. Bounded automatic retries and operator-initiated retries follow Section 3.2.
+
+## Deployment and persistent state
+
+```mermaid
+flowchart LR
+    subgraph Local[Local Docker Compose]
+        DC[Compose worker service] --> CW[Worker container]
+        CW <-->|Poll and acknowledge| EQ[ElasticMQ]
+        CW <-->|Read and commit| PG[(PostgreSQL)]
+        EQ --- EV[(Queue volume)]
+        PG --- PV[(Database volume)]
+    end
+    subgraph AWS[AWS private application subnets]
+        ECR[Amazon ECR] -->|Versioned image| ECS[ECS Fargate worker service]
+        ECS -->|Maintain desired count| W1[Worker task]
+        ECS -->|Maintain desired count| W2[Worker task]
+    end
+    W1 <--> SQS[Amazon SQS]
+    W2 <--> SQS
+    W1 <--> RDS[(RDS PostgreSQL)]
+    W2 <--> RDS
+```
+
+Locally, Docker Compose runs the API, dispatcher and worker as separate services, with a restart policy such as `unless-stopped`. PostgreSQL and ElasticMQ use persistent volumes, with queue persistence enabled. On AWS, separate ECS Fargate services run the API, dispatcher and worker, the worker service starts with two tasks and ECS replaces stopped or unhealthy tasks. The image is identified by its immutable digest, and the recorded artifact version must remain available for retries (route tasks to a matching worker version if releases overlap).
+
+| State | Survives worker replacement? | Location |
+|---|---|---|
+| Original batch, attempts, leases and outbox | Yes | PostgreSQL / RDS |
+| Reports, acknowledgements and audit events | Yes | PostgreSQL / RDS |
+| Unacknowledged queue messages | Yes, subject to queue retention | ElasticMQ / SQS |
+| In-memory classification and temporary files | No | Worker container |
+
+## Kubernetes equivalent
+
+```mermaid
+flowchart TD
+    U[Client] --> I[Ingress with TLS]
+    subgraph K[Kubernetes cluster - pod network]
+        I --> S[ClusterIP API Service]
+        S --> AP[API Deployment pods]
+        DP[Dispatcher Deployment pod]
+        WD[Worker Deployment - 2 replicas] --> P1[Worker pod 1]
+        WD --> P2[Worker pod 2]
+        DP --> Q[Internal queue Service]
+        P1 <--> Q
+        P2 <--> Q
+        AP --> DB[Internal database Service]
+        DP --> DB
+        P1 --> DB
+        P2 --> DB
+        Q --> QS[Queue StatefulSet and PVC]
+        DB --> DS[PostgreSQL StatefulSet and PVC]
+    end
+```
+
+Deployments maintain the desired number of API, dispatcher and worker Pods, replacing failed Pods. Workers poll the queue and require no inbound Service. Internal Services provide stable DNS addresses within the pod network, and PersistentVolumeClaims (PVCs) preserve database and queue data independently of worker Pods. Managed RDS and SQS could replace these in-cluster stateful components on AWS.
+
+A Deployment is more appropriate than a Job for this design because workers continuously consume batches instead of terminating after processing a single batch.
+
+References: [Amazon ECS services](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs_services.html) and [Kubernetes Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/).

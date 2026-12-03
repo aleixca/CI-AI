@@ -1,0 +1,91 @@
+# 3.3 Network flow and topology
+
+## Network flow
+
+The AWS request paths below show how a batch is submitted and how a published report is retrieved. Arrows indicate the direction of requests and responses.
+
+```mermaid
+flowchart LR
+    O[Night operator] -->|POST batch - HTTPS 443| L[Public ALB]
+    R[Morning reviewer] -->|GET report - HTTPS 443| L
+    L -->|Forward request - HTTP 8080| A[Private REST API]
+    A -->|Commit batch or query report - PostgreSQL TLS 5432| D[(RDS PostgreSQL)]
+    D -->|Commit confirmation or report - PostgreSQL TLS 5432| A
+    A -->|API response - HTTP 8080| L
+    L -->|202 Accepted - HTTPS 443| O
+    L -->|200 OK and report - HTTPS 443| R
+    A -->|Fetch signing keys - HTTPS 443| I[Cognito JWKS]
+    X[Dispatcher] <-->|Read and update outbox - PostgreSQL TLS 5432| D
+    X -->|SendMessage - HTTPS 443| Q[Amazon SQS]
+    W[Worker] <-->|Receive and delete messages - HTTPS 443| Q
+    W <-->|Read batch and commit result - PostgreSQL TLS 5432| D
+```
+
+The API verifies the caller's access token, role and team scope before accessing data. Submission returns `202 Accepted` after the batch and outbox task are durably committed, the dispatcher and worker process it asynchronously. Report retrieval returns `200 OK` only when a published report exists and access is authorised. Queue and identity-service requests use HTTPS through the outbound NAT gateway.
+
+## Network topology
+
+```mermaid
+flowchart TB
+    B[Local browser] -->|Loopback HTTPS 443| G
+    subgraph Local[Local laptop - Docker host]
+        subgraph Edge[Docker edge bridge]
+            G[Nginx TLS proxy]
+        end
+        subgraph Internal[Docker internal application bridge]
+            A[REST API 8080]
+            I[Keycloak 8080]
+            X[Dispatcher]
+            W[Worker]
+            Q[ElasticMQ 9324]
+            D[(PostgreSQL 5432)]
+        end
+        G -->|HTTP 8080| A
+        G -->|HTTP 8080| I
+        A --> D
+        A -->|HTTPS via proxy| G
+        I --> D
+        X --> D
+        X --> Q
+        W --> Q
+        W --> D
+    end
+    U[Remote users] --> NET[Internet]
+    subgraph AWS[AWS Region]
+        subgraph VPC[VPC - two Availability Zones]
+            IGW[Internet gateway]
+            subgraph Public[Public subnets A and B]
+                L[Internet-facing ALB]
+                N[NAT gateway]
+            end
+            subgraph App[Private application subnets A and B]
+                T[ECS Fargate API tasks]
+                F[ECS Fargate dispatcher and worker tasks]
+            end
+            subgraph Data[Isolated database subnets A and B]
+                P[(RDS PostgreSQL - Single-AZ)]
+            end
+            IGW --- L
+            N --> IGW
+            L -->|HTTP 8080| T
+            T -->|TLS 5432| P
+            F -->|TLS 5432| P
+            T --> N
+            F --> N
+        end
+        S[Regional SQS endpoint]
+        C[Cognito hosted sign-in and JWKS]
+        E[ECR, Secrets Manager and CloudWatch endpoints]
+    end
+    NET --- IGW
+    NET -->|HTTPS 443| C
+    IGW -.->|Outbound HTTPS 443| S
+    IGW -.->|Outbound HTTPS 443| C
+    IGW -.->|Outbound HTTPS 443| E
+```
+
+- **Local:** Nginx joins both Docker bridges and publishes port 443 on loopback only. The API, Keycloak, queue and database have no published host ports. Docker DNS resolves internal service names. The local API and identity hostnames resolve to Nginx, which terminates TLS using the local CA certificates. Keycloak uses a separate database and credentials on PostgreSQL. Internal queue traffic uses HTTP 9324, and database traffic uses TCP 5432.
+- **AWS:** the ALB and Cognito hosted sign-in are the public user entry points. TLS terminates at the ALB, security groups allow only ALB-to-API traffic on 8080 and authorised application-to-RDS traffic on 5432. Fargate tasks have no public IPs and use NAT for outbound HTTPS. Database subnets have no direct Internet route.
+- **Baseline limitations:** a single NAT gateway and Single-AZ RDS reduce cost but limit availability. Local Docker and AWS Fargate are separate environments, not connected networks.
+
+Reference: [AWS ECS networking and private subnets](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/networking-outbound.html) and [ECS network security](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/security-network.html).

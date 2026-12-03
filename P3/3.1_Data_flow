@@ -1,0 +1,113 @@
+# 3.1 Data flow and database design
+
+## Data flow
+
+```mermaid
+flowchart TD
+    O[Operator] -->|Submit batch| A[REST API]
+    A -->|Store original input and pending task| D[(PostgreSQL)]
+    D -->|Pending task| X[Dispatcher]
+    X -->|Team and batch IDs| Q[Message queue]
+    Q --> W[Worker]
+    D -->|Original readings| W
+    W --> V{Entire batch valid?}
+    V -->|No| F[Reject batch and record diagnostic]
+    V -->|Yes| C[Classify readings using rule v1]
+    C --> P[Generate complete report]
+    F -->|Save rejection and audit event| D
+    P -->|Save report and audit event| D
+    D -->|Published report| A
+    A -->|Return report| R[Authorised reader]
+```
+
+For example, reading `r2` with a vibration of 8.0 mm/s is stored with its original batch, validated and classified as an alert. Its ID is included in the final report. If any reading is invalid, the entire batch is rejected with a diagnostic and no successful report is published.
+
+The API stores the original batch, submission audit event and pending task in one database transaction before confirming acceptance. The dispatcher sends the task to the queue and marks it as sent only after confirmation. Original inputs, processing attempts, reports, acknowledgements and audit events survive worker replacement because they are stored in PostgreSQL, independently of the worker.
+
+## Database model
+
+```mermaid
+erDiagram
+    TEAM ||--o{ BATCH : owns
+    BATCH ||--o{ READING : contains
+    BATCH ||--o| REPORT : produces
+    REPORT ||--o| ACKNOWLEDGEMENT : receives
+    BATCH ||--o{ ATTEMPT : has
+    BATCH ||--o{ OUTBOX : schedules
+    BATCH o|--o{ AUDIT_EVENT : referenced_by
+
+    TEAM {
+        string team_id PK
+    }
+    BATCH {
+        string team_id PK, FK
+        string batch_id PK
+        json original_input
+        string input_hash
+        string status
+        string rule_version
+        string artifact_version
+        datetime submitted_at
+        string diagnostic
+    }
+    READING {
+        string team_id PK, FK
+        string batch_id PK, FK
+        string reading_id PK
+        decimal vibration_mm_s
+        string label
+    }
+    REPORT {
+        string team_id PK, FK
+        string batch_id PK, FK
+        string report_id UK
+        string rule_version
+        string artifact_version
+        int total_count
+        int normal_count
+        int alert_count
+        json alert_ids
+        datetime published_at
+    }
+    ACKNOWLEDGEMENT {
+        string report_id PK, FK
+        string actor_id
+        datetime acknowledged_at
+    }
+    ATTEMPT {
+        string attempt_id PK
+        string team_id FK
+        string batch_id FK
+        string status
+        datetime lease_until
+        string diagnostic
+    }
+    OUTBOX {
+        string message_id PK
+        string team_id FK
+        string batch_id FK
+        datetime sent_at
+    }
+    AUDIT_EVENT {
+        string event_id PK
+        datetime event_time
+        string team_id
+        string batch_id
+        string report_id
+        string actor_id
+        string action
+        string outcome
+        string attempt_id
+    }
+```
+
+Each entity represents a PostgreSQL table. `original_input` and `alert_ids` are stored as JSONB. The READING table contains validated readings only. ATTEMPT tracks processing and recovery; OUTBOX stores tasks awaiting dispatch. Audit references are not enforced as foreign keys because denied attempts may refer to nonexistent resources.
+
+## Retrieval and write rules
+
+- **Batch identity:** `(team_id, batch_id)` is the composite primary key. Readings add `reading_id` to this key. An identical submission returns the existing status or report; different input under the same batch key is rejected.
+- **Single final report:** REPORT uses the same composite key. The worker locks the batch row, checks that its processing attempt still owns the lease, and commits the validated readings, report, final status and audit event in one transaction. Duplicate deliveries cannot create another report. Rule and artifact versions are fixed at submission and preserved on retry.
+- **Single acknowledgement:** `report_id` is the primary key of ACKNOWLEDGEMENT. Repeated authorised sign-offs return the existing acknowledgement without changing its actor or timestamp.
+- **Retrieval:** the API verifies the caller's role and team scope before retrieving a report by `(team_id, batch_id)`. Audit events are retrieved using the same identifiers, ordered by `event_time` and `event_id`, with an index on these four fields. The system alone writes audit events, which are append-only for application identities.
+
+The original batch, reports, acknowledgements and audit history follow the 12-month retention policy established in Section 1.
